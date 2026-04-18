@@ -1,0 +1,16 @@
+[package]
+name = "orchestrator"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+codex-runner = { path = "../codex-runner" }
+dirs.workspace = true
+feishu = { path = "../feishu" }
+serde.workspace = true
+store = { path = "../store" }
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true

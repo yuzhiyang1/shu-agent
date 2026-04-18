@@ -1,0 +1,6 @@
+[[routes]]
+label = "example-repo"
+chat_id = "oc_xxx"
+repo_path = "D:\\program\\code\\your-repo"
+keywords = ["支付", "order", "bug"]
+default = true

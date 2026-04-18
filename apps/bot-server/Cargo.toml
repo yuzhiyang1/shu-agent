@@ -1,0 +1,17 @@
+[package]
+name = "bot-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+codex-runner = { path = "../../crates/codex-runner" }
+dotenvy.workspace = true
+feishu = { path = "../../crates/feishu" }
+orchestrator = { path = "../../crates/orchestrator" }
+serde_json.workspace = true
+store = { path = "../../crates/store" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
