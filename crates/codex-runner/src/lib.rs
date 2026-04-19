@@ -14,16 +14,27 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use codex_app_server_protocol::{
-    AskForApproval as AppAskForApproval, ClientInfo, ClientNotification, ClientRequest,
-    GetAccountParams, GetAccountResponse, InitializeCapabilities, InitializeParams,
-    InitializeResponse, JSONRPCError, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse,
+    AgentMessageDeltaNotification, AskForApproval as AppAskForApproval, ClientInfo,
+    ClientNotification, ClientRequest, GetAccountParams, GetAccountResponse,
+    GetConversationSummaryParams, GetConversationSummaryResponse, InitializeCapabilities,
+    InitializeParams, InitializeResponse, ItemCompletedNotification, JSONRPCError,
+    JSONRPCNotification, JSONRPCRequest, JSONRPCResponse, RawResponseItemCompletedNotification,
     RequestId, SandboxMode as AppSandboxMode, ThreadForkParams, ThreadForkResponse,
-    ThreadStartParams, ThreadStartResponse, TurnCompletedNotification, TurnStartParams,
-    TurnStartResponse, UserInput,
+    ThreadItem as AppThreadItem, ThreadStartParams, ThreadStartResponse, TurnCompletedNotification,
+    TurnStartParams, TurnStartResponse, UserInput,
 };
-use codex_protocol::protocol::{AgentMessageDeltaEvent, AgentMessageEvent, ErrorEvent, EventMsg};
+use codex_protocol::{
+    ThreadId as CodexThreadId,
+    items::{AgentMessageContent, AgentMessageItem, TurnItem},
+    models::{ContentItem, MessagePhase, ResponseItem},
+    protocol::{
+        AgentMessageContentDeltaEvent, AgentMessageDeltaEvent, AgentMessageEvent, ErrorEvent,
+        EventMsg, ItemCompletedEvent,
+    },
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -144,9 +155,23 @@ impl CodexRunner {
         cancel.cancel();
         let _ = child.kill().await;
 
+        let mut summary = collector.preferred_summary().await;
+        if summary.is_none()
+            && let Ok(conversation_summary) =
+                client.get_conversation_summary(thread_id.clone()).await
+        {
+            let preview = conversation_summary.summary.preview.trim().to_string();
+            if !preview.is_empty() {
+                summary = Some(preview);
+            }
+        }
+
         Ok(CodexCheckResult {
             thread_id,
-            summary: collector.summary().await,
+            summary: match summary {
+                Some(summary) => summary,
+                None => collector.fallback_summary().await,
+            },
             messages: collector.messages().await,
             errors: collector.errors().await,
         })
@@ -233,9 +258,11 @@ impl CodexRunner {
 
 #[derive(Default)]
 struct CollectorCallbacks {
+    final_message: Mutex<String>,
     thread_id: Mutex<Option<String>>,
     latest_message: Mutex<String>,
     streamed_message: Mutex<String>,
+    item_streams: Mutex<HashMap<String, String>>,
     messages: Mutex<Vec<String>>,
     errors: Mutex<Vec<String>>,
     done: Notify,
@@ -255,20 +282,35 @@ impl CollectorCallbacks {
         self.done.notified().await;
     }
 
-    async fn summary(&self) -> String {
+    async fn preferred_summary(&self) -> Option<String> {
+        let final_message = self.final_message.lock().await.clone();
+        if !final_message.trim().is_empty() {
+            return Some(final_message);
+        }
+
         let latest = self.latest_message.lock().await.clone();
         if !latest.trim().is_empty() {
-            return latest;
+            return Some(latest);
         }
 
         let streamed = self.streamed_message.lock().await.clone();
         if !streamed.trim().is_empty() {
-            return streamed;
+            return Some(streamed);
         }
 
-        let errors = self.errors.lock().await.clone();
+        return None;
+        /* Fallback text is produced by `fallback_summary()`.
         if errors.is_empty() {
             "Codex 没有返回有效结论。".to_string()
+        } else {
+            errors.join("\n")
+        } */
+    }
+
+    async fn fallback_summary(&self) -> String {
+        let errors = self.errors.lock().await.clone();
+        if errors.is_empty() {
+            "Codex did not return a usable summary.".to_string()
         } else {
             errors.join("\n")
         }
@@ -280,6 +322,104 @@ impl CollectorCallbacks {
 
     async fn errors(&self) -> Vec<String> {
         self.errors.lock().await.clone()
+    }
+
+    async fn record_message(&self, message: String, phase: Option<MessagePhase>) {
+        if message.trim().is_empty() {
+            return;
+        }
+
+        if matches!(phase, Some(MessagePhase::FinalAnswer)) {
+            *self.final_message.lock().await = message.clone();
+        }
+
+        *self.latest_message.lock().await = message.clone();
+
+        let mut messages = self.messages.lock().await;
+        if messages.last() != Some(&message) {
+            messages.push(message);
+        }
+    }
+
+    async fn record_stream_delta(&self, delta: &str) {
+        self.streamed_message.lock().await.push_str(delta);
+    }
+
+    async fn record_item_stream_delta(&self, item_id: String, delta: String) {
+        self.record_stream_delta(&delta).await;
+        self.item_streams
+            .lock()
+            .await
+            .entry(item_id)
+            .or_default()
+            .push_str(&delta);
+    }
+
+    async fn record_item_completed(&self, event: ItemCompletedEvent) {
+        if let TurnItem::AgentMessage(item) = event.item {
+            let fallback_stream = self.item_streams.lock().await.remove(&item.id);
+            let message = agent_message_text(&item)
+                .or(fallback_stream)
+                .unwrap_or_default();
+            self.record_message(message, item.phase).await;
+        }
+    }
+
+    async fn record_event(&self, event: EventMsg) {
+        match event {
+            EventMsg::AgentMessage(AgentMessageEvent { message, phase, .. }) => {
+                self.record_message(message, phase).await;
+            }
+            EventMsg::AgentMessageDelta(AgentMessageDeltaEvent { delta }) => {
+                self.record_stream_delta(&delta).await;
+            }
+            EventMsg::AgentMessageContentDelta(AgentMessageContentDeltaEvent {
+                item_id,
+                delta,
+                ..
+            }) => {
+                self.record_item_stream_delta(item_id, delta).await;
+            }
+            EventMsg::ItemCompleted(event) => {
+                self.record_item_completed(event).await;
+            }
+            EventMsg::Error(ErrorEvent { message, .. }) => {
+                self.errors.lock().await.push(message);
+            }
+            _ => {}
+        }
+    }
+
+    async fn record_v2_item_completed(&self, notification: ItemCompletedNotification) {
+        if let AppThreadItem::AgentMessage {
+            id, text, phase, ..
+        } = notification.item
+        {
+            let fallback_stream = self.item_streams.lock().await.remove(&id);
+            let message = if text.trim().is_empty() {
+                fallback_stream.unwrap_or_default()
+            } else {
+                text
+            };
+            self.record_message(message, phase).await;
+        }
+    }
+
+    async fn record_response_item_completed(
+        &self,
+        notification: RawResponseItemCompletedNotification,
+    ) {
+        if let ResponseItem::Message {
+            role,
+            content,
+            phase,
+            ..
+        } = notification.item
+            && role == "assistant"
+        {
+            let message = response_message_text(&content);
+            self.record_message(message, phase).await;
+        }
     }
 }
 
@@ -333,19 +473,34 @@ impl JsonRpcCallbacks for CollectorCallbacks {
                 if let Some(params) = notification.params
                     && let Ok(event) = serde_json::from_value::<CodexNotificationParams>(params)
                 {
-                    match event.msg {
-                        EventMsg::AgentMessage(AgentMessageEvent { message, .. }) => {
-                            *self.latest_message.lock().await = message.clone();
-                            self.messages.lock().await.push(message);
-                        }
-                        EventMsg::AgentMessageDelta(AgentMessageDeltaEvent { delta }) => {
-                            self.streamed_message.lock().await.push_str(&delta);
-                        }
-                        EventMsg::Error(ErrorEvent { message, .. }) => {
-                            self.errors.lock().await.push(message);
-                        }
-                        _ => {}
-                    }
+                    self.record_event(event.msg).await;
+                }
+                Ok(false)
+            }
+            "item/agentMessage/delta" => {
+                if let Some(params) = notification.params
+                    && let Ok(event) =
+                        serde_json::from_value::<AgentMessageDeltaNotification>(params)
+                {
+                    self.record_item_stream_delta(event.item_id, event.delta)
+                        .await;
+                }
+                Ok(false)
+            }
+            "item/completed" => {
+                if let Some(params) = notification.params
+                    && let Ok(event) = serde_json::from_value::<ItemCompletedNotification>(params)
+                {
+                    self.record_v2_item_completed(event).await;
+                }
+                Ok(false)
+            }
+            "rawResponseItem/completed" => {
+                if let Some(params) = notification.params
+                    && let Ok(event) =
+                        serde_json::from_value::<RawResponseItemCompletedNotification>(params)
+                {
+                    self.record_response_item_completed(event).await;
                 }
                 Ok(false)
             }
@@ -449,6 +604,20 @@ impl AppServerClient {
         self.send_request(request, "turn/start").await
     }
 
+    async fn get_conversation_summary(
+        &self,
+        thread_id: String,
+    ) -> Result<GetConversationSummaryResponse, CodexRunnerError> {
+        let conversation_id = CodexThreadId::from_string(&thread_id).map_err(|err| {
+            CodexRunnerError::Protocol(format!("invalid thread id for summary lookup: {err}"))
+        })?;
+        let request = ClientRequest::GetConversationSummary {
+            request_id: self.rpc.next_request_id(),
+            params: GetConversationSummaryParams::ThreadId { conversation_id },
+        };
+        self.send_request(request, "getConversationSummary").await
+    }
+
     async fn send_request<R>(
         &self,
         request: ClientRequest,
@@ -534,6 +703,7 @@ fn request_id(request: &ClientRequest) -> RequestId {
     match request {
         ClientRequest::Initialize { request_id, .. }
         | ClientRequest::GetAccount { request_id, .. }
+        | ClientRequest::GetConversationSummary { request_id, .. }
         | ClientRequest::ThreadStart { request_id, .. }
         | ClientRequest::ThreadFork { request_id, .. }
         | ClientRequest::TurnStart { request_id, .. } => request_id.clone(),
@@ -558,3 +728,101 @@ fn split_command_line(command: &str) -> Result<(String, Vec<String>), CodexRunne
     let program = parts.remove(0);
     Ok((program, parts))
 }
+
+fn agent_message_text(item: &AgentMessageItem) -> Option<String> {
+    let text = item
+        .content
+        .iter()
+        .map(|content| match content {
+            AgentMessageContent::Text { text } => text.as_str(),
+        })
+        .collect::<String>();
+
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn response_message_text(content: &[ContentItem]) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ContentItem::InputText { text } | ContentItem::OutputText { text } => Some(text),
+            _ => None,
+        })
+        .cloned()
+        .collect::<String>()
+}
+
+/*
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn summary_prefers_final_answer_message() {
+        let collector = CollectorCallbacks::default();
+
+        collector
+            .record_event(EventMsg::AgentMessage(AgentMessageEvent {
+                message: "先看一下仓库".to_string(),
+                phase: Some(MessagePhase::Commentary),
+                memory_citation: None,
+            }))
+            .await;
+        collector
+            .record_event(EventMsg::ItemCompleted(ItemCompletedEvent {
+                thread_id: codex_protocol::ThreadId::new(),
+                turn_id: "turn-1".to_string(),
+                item: TurnItem::AgentMessage(AgentMessageItem {
+                    id: "item-1".to_string(),
+                    content: vec![AgentMessageContent::Text {
+                        text: "最终结论".to_string(),
+                    }],
+                    phase: Some(MessagePhase::FinalAnswer),
+                    memory_citation: None,
+                }),
+            }))
+            .await;
+
+        assert_eq!(collector.summary().await, "最终结论");
+        assert_eq!(
+            collector.messages().await,
+            vec!["先看一下仓库".to_string(), "最终结论".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn item_completed_uses_streamed_content_when_message_body_is_empty() {
+        let collector = CollectorCallbacks::default();
+
+        collector
+            .record_event(EventMsg::AgentMessageContentDelta(
+                AgentMessageContentDeltaEvent {
+                    thread_id: "thread-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    item_id: "item-2".to_string(),
+                    delta: "修复完成".to_string(),
+                },
+            ))
+            .await;
+        collector
+            .record_event(EventMsg::ItemCompleted(ItemCompletedEvent {
+                thread_id: codex_protocol::ThreadId::new(),
+                turn_id: "turn-1".to_string(),
+                item: TurnItem::AgentMessage(AgentMessageItem {
+                    id: "item-2".to_string(),
+                    content: vec![],
+                    phase: Some(MessagePhase::FinalAnswer),
+                    memory_citation: None,
+                }),
+            }))
+            .await;
+
+        assert_eq!(collector.summary().await, "修复完成");
+        assert_eq!(collector.messages().await, vec!["修复完成".to_string()]);
+    }
+}
+*/

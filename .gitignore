@@ -1,4 +1,8 @@
 /target
+/vendor
+.tmp/
 .env
+.env.*
+!.env.example
 *.db
 config/repos.toml
